@@ -1,6 +1,7 @@
 import { logger } from "../logger.js";
 import { execSync, spawn } from "node:child_process";
 import { join } from "node:path";
+import { realpathSync } from "node:fs";
 
 export interface QueryOptions {
   prompt: string;
@@ -23,6 +24,21 @@ export interface QueryResult {
 
 const OPENCODE_URL = process.env.OPENCODE_URL || "http://localhost:4096";
 const OPENCODE_PORT = 4096;
+
+function resolveToReal(p: string): string {
+  try {
+    const resolved = realpathSync.native(p);
+    return resolved.startsWith("\\\\?\\") ? resolved.slice(4) : resolved;
+  } catch { return p; }
+}
+
+function toBackslash(p: string): string {
+  return p.replace(/\//g, "\\");
+}
+
+function isUserSession(session: { title: string }): boolean {
+  return !/\(@\w+ subagent\)$/.test(session.title);
+}
 
 function checkOpenCodeInstalled(): boolean {
   try {
@@ -130,8 +146,7 @@ async function createSession(title: string, cwd?: string): Promise<string> {
 
   let url = `${OPENCODE_URL}/session`;
   if (cwd) {
-    const normalizedPath = cwd.replace(/\//g, '\\');
-    url += `?directory=${encodeURIComponent(normalizedPath)}`;
+    url += `?directory=${encodeURIComponent(toBackslash(resolveToReal(cwd)))}`;
   }
 
   const res = await fetch(url, {
@@ -155,8 +170,7 @@ async function listSessions(cwd?: string): Promise<Array<{id: string, title: str
 
   let url = `${OPENCODE_URL}/session`;
   if (cwd) {
-    const normalizedPath = cwd.replace(/\//g, '\\');
-    url += `?directory=${encodeURIComponent(normalizedPath)}`;
+    url += `?directory=${encodeURIComponent(toBackslash(resolveToReal(cwd)))}`;
   }
 
   const res = await fetch(url, {
@@ -286,8 +300,18 @@ export async function openCodeQuery(options: QueryOptions): Promise<QueryResult>
   try {
     let sessionId = resume || "";
     if (!sessionId) {
-      const sessionTitle = title || "微信: 会话";
-      sessionId = await createSession(sessionTitle, cwd);
+      if (cwd) {
+        const existing = (await listSessions(cwd)).filter(isUserSession);
+        if (existing.length > 0) {
+          sessionId = existing.reduce((a, b) =>
+            (a.time.updated > b.time.updated) ? a : b
+          ).id;
+        }
+      }
+      if (!sessionId) {
+        const sessionTitle = title || "微信: 会话";
+        sessionId = await createSession(sessionTitle, cwd);
+      }
     }
 
     const parts: any[] = [{ type: "text", text: prompt }];
@@ -321,8 +345,21 @@ export async function openCodeQuery(options: QueryOptions): Promise<QueryResult>
   }
 }
 
-export function getOpenCodeClient(): null {
-  return null;
+async function setOpenCodeCwd(directory: string): Promise<void> {
+  try {
+    const normalizedPath = toBackslash(directory);
+    logger.info("Setting OpenCode cwd", { directory: normalizedPath });
+    const res = await fetch(`${OPENCODE_URL}/global/cwd`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ directory: normalizedPath }),
+    });
+    if (!res.ok) {
+      logger.warn("setOpenCodeCwd failed", { status: res.status });
+    }
+  } catch (err) {
+    logger.warn("setOpenCodeCwd error", { error: String(err) });
+  }
 }
 
-export { listSessions, createSession };
+export { listSessions, createSession, setOpenCodeCwd };

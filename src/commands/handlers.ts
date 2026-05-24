@@ -1,8 +1,8 @@
 import type { CommandContext, CommandResult } from './router.js';
-import { readFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, realpathSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve, isAbsolute, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { listSessions, createSession } from '../opencode/provider.js';
+import { listSessions, createSession, setOpenCodeCwd } from '../opencode/provider.js';
 import { loadConfig } from '../config.js';
 
 const HELP_TEXT = `可用命令：
@@ -73,14 +73,25 @@ function normalizePath(p: string): string {
   return p.replace(/\\/g, '/');
 }
 
-export function handleCwd(ctx: CommandContext, args: string): CommandResult {
+function resolveToReal(p: string): string {
+  try {
+    const resolved = realpathSync.native(p);
+    // On Windows, native realpath may return \\?\ prefix; strip it
+    if (resolved.startsWith('\\\\?\\')) {
+      return resolved.slice(4);
+    }
+    return resolved;
+  } catch { return p; }
+}
+
+export async function handleCwd(ctx: CommandContext, args: string): Promise<CommandResult> {
   if (!args) {
     return { reply: `当前工作目录: ${ctx.session.workingDirectory}\n用法: /cwd <路径>`, handled: true };
   }
 
   const config = loadConfig();
-  const baseDir = normalizePath(config.workingDirectory);
-  const currentDir = normalizePath(ctx.session.workingDirectory);
+  const baseDir = normalizePath(resolveToReal(config.workingDirectory));
+  const currentDir = normalizePath(resolveToReal(ctx.session.workingDirectory));
 
   let targetPath: string;
   if (isAbsolute(args)) {
@@ -90,24 +101,32 @@ export function handleCwd(ctx: CommandContext, args: string): CommandResult {
   }
 
   if (!existsSync(targetPath)) {
-    try {
-      mkdirSync(targetPath, { recursive: true });
-    } catch (err) {
-      return { reply: `⚠️ 无法创建目录: ${targetPath}\n错误: ${String(err)}`, handled: true };
-    }
+    return { reply: `⚠️ 目录不存在: ${targetPath}`, handled: true };
   }
 
-  const targetNormalized = normalizePath(targetPath);
-  const isInsideBase = isPathInside(baseDir, targetNormalized);
-
-  if (!isInsideBase) {
+  const realTarget = normalizePath(resolveToReal(targetPath));
+  if (!isPathInside(baseDir, realTarget)) {
     return {
-      reply: `⚠️ 目标目录超出允许范围\n允许范围: ${baseDir}\n目标目录: ${targetPath}`,
+      reply: `⚠️ 目标目录超出允许范围\n允许范围: ${baseDir}\n目标目录: ${realTarget}`,
       handled: true
     };
   }
 
-  ctx.updateSession({ workingDirectory: targetPath });
+  ctx.updateSession({ workingDirectory: realTarget });
+
+  // 通知 OpenCode 服务切换到子目录
+  setOpenCodeCwd(realTarget);
+
+  // 自动加载此目录的最新会话
+  const sessions = (await listSessions(realTarget)).filter(s => !isSubagentSession(s));
+  if (sessions.length > 0) {
+    const latest = sessions.reduce((a, b) =>
+      (a.time.updated > b.time.updated) ? a : b
+    );
+    ctx.updateSession({ sdkSessionId: latest.id });
+    return { reply: `✅ 工作目录已切换为: ${targetPath}\n📌 已加载会话: ${latest.title}`, handled: true };
+  }
+
   return { reply: `✅ 工作目录已切换为: ${targetPath}`, handled: true };
 }
 
@@ -191,18 +210,24 @@ export function handleStatus(ctx: CommandContext): CommandResult {
   return { reply: lines.join('\n'), handled: true };
 }
 
-export async function handleSkills(ctx: CommandContext): Promise<CommandResult> {
-  if (!ctx.opencodeClient) {
-    return { reply: '⚠️ OpenCode 服务未连接', handled: true };
-  }
-
+export async function handleSkills(_ctx: CommandContext): Promise<CommandResult> {
   try {
-    const agents = await ctx.opencodeClient.app.agents();
-    const agentList = agents.data as any[];
-    if (agentList.length === 0) {
+    const OPENCODE_URL = process.env.OPENCODE_URL || 'http://localhost:4096';
+    const res = await fetch(`${OPENCODE_URL}/agent`, {
+      headers: { "Accept": "application/json" },
+    });
+    if (!res.ok) {
+      return { reply: '⚠️ 获取技能列表失败: OpenCode 服务不可用', handled: true };
+    }
+    const agents = await res.json() as Array<{ name: string; description?: string; mode?: string }>;
+    if (agents.length === 0) {
       return { reply: '暂无可用技能', handled: true };
     }
-    const lines = agentList.map(a => `- ${a.name}: ${a.description || '无描述'}`);
+    const lines = agents.map(a => {
+      const desc = a.description ? `: ${a.description}` : '';
+      const mode = a.mode ? ` [${a.mode}]` : '';
+      return `- ${a.name}${mode}${desc}`;
+    });
     return { reply: `📋 可用技能：\n\n${lines.join('\n')}`, handled: true };
   } catch (err) {
     return { reply: `⚠️ 获取技能列表失败: ${String(err)}`, handled: true };
@@ -321,11 +346,16 @@ export function handleVersion(): CommandResult {
   }
 }
 
+function isSubagentSession(session: { title: string }): boolean {
+  return /\(@\w+ subagent\)$/.test(session.title);
+}
+
 export async function handleSessions(ctx: CommandContext): Promise<CommandResult> {
   const cwd = ctx.session.workingDirectory;
   
   try {
-    const sessions = await listSessions(cwd);
+    const all = await listSessions(cwd);
+    const sessions = all.filter(s => !isSubagentSession(s));
     
     if (sessions.length === 0) {
       return { reply: `暂无会话记录\n当前目录: ${cwd}`, handled: true };
@@ -364,7 +394,8 @@ export async function handleSession(ctx: CommandContext, args: string): Promise<
     }
 
     try {
-      const sessions = await listSessions(currentCwd);
+      const all = await listSessions(currentCwd);
+      const sessions = all.filter(s => !isSubagentSession(s));
       if (sessions.length === 0) {
         return { reply: '⚠️ 当前目录暂无会话，请先使用 /new 创建', handled: true };
       }

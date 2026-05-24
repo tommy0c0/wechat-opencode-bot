@@ -10,7 +10,6 @@ export interface CommandContext {
   getChatHistoryText?: (limit?: number) => string;
   rejectPendingPermission?: () => boolean;
   text: string;
-  opencodeClient?: any;
 }
 
 export interface CommandResult {
@@ -52,7 +51,7 @@ export async function routeCommand(ctx: CommandContext): Promise<CommandResult> 
     case 'reset':
       return handleReset(ctx);
     case 'cwd':
-      return handleCwd(ctx, args);
+      return await handleCwd(ctx, args);
     case 'ls':
       return handleLs(ctx);
     case 'model':

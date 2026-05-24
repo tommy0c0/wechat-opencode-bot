@@ -1,7 +1,7 @@
 import { createInterface } from 'node:readline';
 import process from 'node:process';
-import { join, dirname } from 'node:path';
-import { mkdirSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join, dirname, resolve } from 'node:path';
+import { mkdirSync, existsSync, realpathSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { execSync, spawn } from 'node:child_process';
 
 import { loadLatestAccount } from './wechat/accounts.js';
@@ -12,7 +12,7 @@ import { extractText, extractFirstImageUrl } from './wechat/media.js';
 import { createSessionStore, type Session } from './session.js';
 import { createPermissionBroker } from './permission.js';
 import { routeCommand, type CommandContext, type CommandResult } from './commands/router.js';
-import { openCodeQuery, initOpenCode, getOpenCodeClient, type QueryOptions } from './opencode/provider.js';
+import { openCodeQuery, initOpenCode, type QueryOptions } from './opencode/provider.js';
 import { loadConfig, saveConfig } from './config.js';
 import { logger } from './logger.js';
 import { DATA_DIR } from './constants.js';
@@ -89,6 +89,34 @@ async function runSetup(): Promise<void> {
 
 const processingMsgIds = new Set<string>();
 
+function isPathInside(parent: string, child: string): boolean {
+  const normalizedParent = parent.replace(/\\/g, '/').replace(/\/$/, '');
+  const normalizedChild = child.replace(/\\/g, '/').replace(/\/$/, '');
+  return normalizedChild.startsWith(normalizedParent + '/') || normalizedChild === normalizedParent;
+}
+
+function resolveToReal(p: string): string {
+  try {
+    const resolved = realpathSync.native(p);
+    return resolved.startsWith('\\\\?\\') ? resolved.slice(4) : resolved;
+  } catch { return p; }
+}
+
+function resolveEffectiveCwd(base: string, sessionWd: string): string {
+  const baseNorm = base.replace(/\\/g, '/');
+  const sessionNorm = sessionWd.replace(/\\/g, '/');
+  const cwdNorm = process.cwd().replace(/\\/g, '/');
+
+  if (sessionNorm === cwdNorm) return baseNorm;
+  if (!existsSync(sessionNorm)) return baseNorm;
+
+  const realBase = resolveToReal(base).replace(/\\/g, '/');
+  const realSession = resolveToReal(sessionNorm).replace(/\\/g, '/');
+  if (!isPathInside(realBase, realSession)) return baseNorm;
+
+  return sessionNorm;
+}
+
 async function runDaemon(): Promise<void> {
   const config = loadConfig();
   const account = loadLatestAccount();
@@ -98,22 +126,22 @@ async function runDaemon(): Promise<void> {
     process.exit(1);
   }
 
-  console.log('正在连接 OpenCode 服务...');
-  try {
-    await initOpenCode(config.workingDirectory);
-    console.log('✅ OpenCode 服务已连接');
-  } catch (err) {
-    console.error('\n' + (err instanceof Error ? err.message : String(err)));
-    process.exit(1);
-  }
-
   const api = new WeChatApi(account.botToken, account.baseUrl);
   const sessionStore = createSessionStore();
   const session: Session = sessionStore.load(account.accountId);
 
-  if (config.workingDirectory && session.workingDirectory === process.cwd()) {
-    session.workingDirectory = config.workingDirectory;
-    sessionStore.save(account.accountId, session);
+  const effectiveCwd = resolveEffectiveCwd(config.workingDirectory, session.workingDirectory);
+  session.workingDirectory = effectiveCwd;
+  session.state = 'idle';
+  sessionStore.save(account.accountId, session);
+
+  console.log('正在连接 OpenCode 服务...');
+  try {
+    await initOpenCode(effectiveCwd);
+    console.log('✅ OpenCode 服务已连接');
+  } catch (err) {
+    console.error('\n' + (err instanceof Error ? err.message : String(err)));
+    process.exit(1);
   }
 
   const sender = createSender(api, account.accountId);
@@ -236,7 +264,7 @@ async function handleMessage(
       getChatHistoryText: (limit?: number) => sessionStore.getChatHistoryText(session, limit),
       rejectPendingPermission: () => permissionBroker.rejectPending(account.accountId),
       text: userText,
-      opencodeClient: getOpenCodeClient(),
+
     };
 
     const result: CommandResult = await routeCommand(ctx);
@@ -403,7 +431,19 @@ async function sendToOpenCode(
 
     if (result.error) {
       logger.error('OpenCode query error', { error: result.error });
-      await sender.sendText(fromUserId, contextToken, '⚠️ OpenCode 处理请求时出错，请稍后重试。');
+      let userMsg: string;
+      if (/fetch failed|ECONNREFUSED|connect ECONN/i.test(result.error)) {
+        userMsg = '⚠️ OpenCode 服务连接失败，请检查服务是否正在运行。';
+      } else if (/API Key/i.test(result.error)) {
+        userMsg = '⚠️ OpenCode AI 模型 API Key 未配置或无效，请检查配置。';
+      } else if (/timeout|abort/i.test(result.error)) {
+        userMsg = '⏰ OpenCode 处理超时（30 分钟），请稍后重试或简化指令。';
+      } else if (result.error.length > 120) {
+        userMsg = '⚠️ OpenCode 处理请求时出错，请稍后重试。';
+      } else {
+        userMsg = `⚠️ OpenCode 处理请求时出错: ${result.error}`;
+      }
+      await sender.sendText(fromUserId, contextToken, userMsg);
     } else if (result.text) {
       sessionStore.addChatMessage(session, 'assistant', result.text);
 
